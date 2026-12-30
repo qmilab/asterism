@@ -4,6 +4,7 @@
 // serves Node installs is exercised here. The full path is additionally certified
 // on a real Node runtime by `scripts/node-acceptance.mjs`.
 
+import { connect } from "node:net";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { AsterismStore } from "@qmilab/asterism-core";
@@ -189,6 +190,109 @@ test("serveNode drains an in-flight SSE run on stop() instead of tearing it down
 
   // stop() resolves only after that in-flight SSE run drained.
   await stopped;
+});
+
+// The three below drive raw sockets, because what they pin is what shutdown does to a
+// connection the client keeps open — and whether `fetch` keeps one open is up to the
+// runtime. `serveNode` is given a handler directly, with each reply held back until the
+// test releases it by path.
+
+/** A server whose every reply waits until `reply(path, body)` is called for it. */
+async function bindHeld() {
+  const held = new Map<string, (body: string) => void>();
+  const running = await serveNode({ port: 0, hostname: "127.0.0.1" }, (req) => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    held.set(new URL(req.url).pathname, resolve);
+    return promise.then((body) => new Response(body));
+  });
+  return {
+    running,
+    reached: (path: string) => until(() => held.has(path)),
+    reply: (path: string, body: string) => held.get(path)!(body),
+  };
+}
+
+/** A client that never closes its own end, and counts what it is sent. */
+async function rawClient(port: number) {
+  const socket = connect(port, "127.0.0.1");
+  const seen = { bytes: 0, tail: "", closed: false };
+  socket.on("data", (chunk) => {
+    seen.bytes += chunk.length;
+    seen.tail = (seen.tail + chunk.toString("latin1")).slice(-2000);
+  });
+  socket.on("close", () => (seen.closed = true));
+  socket.on("error", () => {});
+  await new Promise<void>((r) => socket.on("connect", () => r()));
+  return { socket, seen, get: (path: string) => socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`) };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached within 3s");
+    await Bun.sleep(5);
+  }
+}
+
+test("stop() does not wait for a client that keeps its connection open after its answer", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/a");
+  await reached("/a"); // busy when shutdown begins, so closing idle connections then misses it
+
+  const began = performance.now();
+  const stopped = running.stop();
+  reply("/a", "the answer");
+  await stopped;
+
+  // Left to itself, node holds the connection for its keep-alive timeout: 5s and up.
+  expect(performance.now() - began).toBeLessThan(2000);
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("the answer");
+});
+
+test("stop() lets a slow client finish a large reply while others are closed", async () => {
+  const size = 24 * 1024 * 1024; // far more than the socket buffers hold
+  const { running, reached, reply } = await bindHeld();
+  const quick = await rawClient(running.port);
+  const slow = await rawClient(running.port);
+  quick.get("/quick");
+  slow.get("/slow");
+  await reached("/quick");
+  await reached("/slow");
+  slow.socket.pause();
+
+  const stopped = running.stop();
+  reply("/slow", "x".repeat(size));
+  await Bun.sleep(100); // the large reply is written, and stuck behind a client not reading it
+  reply("/quick", "done");
+  await until(() => quick.seen.closed);
+  slow.socket.resume();
+
+  await stopped;
+  await until(() => slow.seen.closed);
+  expect(slow.seen.bytes).toBeGreaterThan(size); // the body, plus its headers
+});
+
+test("stop() waits for a second request sent on a connection before the first was answered", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/first");
+  client.get("/second");
+  await reached("/first");
+  await reached("/second"); // both are being worked on, over one connection
+
+  let stopped = false;
+  const stopping = running.stop().then(() => (stopped = true));
+  reply("/first", "first answer");
+  await until(() => client.seen.tail.includes("first answer"));
+  await Bun.sleep(50);
+  expect(stopped).toBe(false);
+
+  reply("/second", "second answer");
+  await stopping;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("second answer");
 });
 
 test("serveNode answers a malformed body with a clean 400, not a crash", async () => {

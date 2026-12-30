@@ -11,7 +11,7 @@
 
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { Readable } from "node:stream";
 import type { RunningServer } from "./index.js";
 
@@ -80,7 +80,27 @@ export function serveNode(
   opts: { port: number; hostname: string },
   handler: (req: Request) => Promise<Response>,
 ): Promise<RunningServer> {
+  // Every open connection, and how many requests on it are still being answered.
+  // Shutdown closes each one as its own count reaches zero, rather than asking the
+  // server to close the idle ones: that misses a connection busy at that moment, and
+  // node's idea of idle leaves out a connection that never sent a request (on Node 22
+  // and 24) while including one whose reply is written but not yet delivered.
+  const connections = new Map<Socket, { unanswered: number }>();
+  let stopping = false;
+
   const server = createServer((req, res) => {
+    const socket = req.socket;
+    const connection = connections.get(socket);
+    if (connection) connection.unanswered += 1;
+    // "close" follows a delivered response and an abandoned one alike.
+    res.on("close", () => {
+      if (!connection) return;
+      connection.unanswered -= 1;
+      // The count, not the event, decides: a client may have sent its next request
+      // without waiting for this answer, and that run is still in flight.
+      if (stopping && connection.unanswered === 0) socket.destroySoon();
+    });
+
     void (async () => {
       try {
         writeWebResponse(res, await handler(toWebRequest(req, opts.hostname)));
@@ -96,6 +116,11 @@ export function serveNode(
     })();
   });
 
+  server.on("connection", (socket: Socket) => {
+    connections.set(socket, { unanswered: 0 });
+    socket.on("close", () => connections.delete(socket));
+  });
+
   return new Promise<RunningServer>((resolve, reject) => {
     server.on("error", reject);
     server.listen(opts.port, opts.hostname, () => {
@@ -106,19 +131,26 @@ export function serveNode(
         hostname: opts.hostname,
         url: `http://${opts.hostname}:${boundPort}`,
         // Graceful shutdown. `close()` stops accepting new connections and resolves
-        // only once every ACTIVE request has finished. That covers BOTH buffered
+        // once every open one is gone. A connection with a request still being
+        // answered stays until that answer is delivered, which covers BOTH buffered
         // runs and SSE runs: an SSE response's lifetime is bounded by its run
         // settling — the producer always ends with `controller.close()` — so it
         // drains like any other request rather than being force-closed while its
         // `executeRun` is still writing. The caller (the CLI) tears down the store
-        // only after stop() resolves, so a run is never persisting into a closing
-        // database. `closeIdleConnections()` drops idle keep-alive sockets that
-        // would otherwise hold close() open. (A genuinely hung run blocks graceful
-        // stop, as it would a buffered one; the CLI's second interrupt forces exit.)
+        // only after stop() resolves.
+        //
+        // Every other connection is closed here, or as soon as its last answer is
+        // delivered: a client that keeps its connection open for reuse, or that
+        // opened one and never sent anything, has nothing to wait for. (A genuinely
+        // hung run blocks graceful stop, as it would a buffered one; the CLI's second
+        // interrupt forces exit.)
         stop: () =>
           new Promise<void>((done) => {
+            stopping = true;
             server.close(() => done());
-            server.closeIdleConnections?.();
+            for (const [socket, { unanswered }] of connections) {
+              if (unanswered === 0) socket.destroySoon();
+            }
           }),
       });
     });

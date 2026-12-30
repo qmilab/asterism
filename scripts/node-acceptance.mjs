@@ -16,6 +16,7 @@
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -350,13 +351,22 @@ async function part3DrainUnderNode() {
     });
     await reached; // the SSE producer is mid-run
 
+    // A connection that is opened and never used, as a browser opens spares.
+    const silent = connect(running.port, "127.0.0.1");
+    silent.on("error", () => {});
+    await new Promise((r) => silent.on("connect", r));
+
     // Begin shutdown while the run is still executing, then let it finish.
     const stopped = running.stop();
     release();
 
     const body = await (await inflight).text();
     check("SSE run drained to its result frame on shutdown", body.includes("event: result") && body.includes("drained on node"));
-    await stopped; // resolves only after the in-flight run drained
+    // Resolves once the in-flight run drained, and then promptly: neither the client's
+    // kept-open connection nor the silent one has anything left to wait for. The silent
+    // one used to hold shutdown for as long as it stayed open.
+    const late = new Promise((r) => setTimeout(r, 2000, "late").unref?.());
+    check("shutdown does not wait on connections with nothing left to answer", (await Promise.race([stopped, late])) !== "late");
 
     // The run reached the store before it was torn down (no write-after-close).
     const events = store.events.tail(agent.id, {});
