@@ -16,6 +16,7 @@
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -344,17 +345,19 @@ async function part3DrainUnderNode() {
 
   const running = await serve({ store, agent, adapter, authToken: HTTP_TOKEN, port: 0 });
   try {
+    // A connection that is opened and never used, as a browser opens spares. Opened
+    // before the run's own, so that by the time the run is reached the server is certain
+    // to have accepted this one; one still waiting to be accepted would prove nothing.
+    const silent = connect(running.port, "127.0.0.1");
+    await once(silent, "connect"); // rejects if the connection is refused
+    silent.on("error", () => {});
+
     const inflight = fetch(`${running.url}/agents/personal/runs`, {
       method: "POST",
       headers: authed({ "content-type": "application/json", accept: "text/event-stream" }),
       body: JSON.stringify({ input: "slow stream" }),
     });
     await reached; // the SSE producer is mid-run
-
-    // A connection that is opened and never used, as a browser opens spares.
-    const silent = connect(running.port, "127.0.0.1");
-    silent.on("error", () => {});
-    await new Promise((r) => silent.on("connect", r));
 
     // Begin shutdown while the run is still executing, then let it finish.
     const stopped = running.stop();

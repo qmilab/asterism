@@ -100,15 +100,24 @@ export function serveNode(
       // without waiting for this answer, and that run is still in flight.
       if (stopping && connection.unanswered === 0) socket.destroySoon();
     });
+    // Tell the client when this answer is the connection's last. One that reused it
+    // would have its request cut off, unable to tell whether the run it asked for had
+    // started; one that knows opens a new connection and is plainly refused.
+    const announceClose = () => {
+      if (stopping && connection?.unanswered === 1) res.setHeader("connection", "close");
+    };
 
     void (async () => {
       try {
-        writeWebResponse(res, await handler(toWebRequest(req, opts.hostname)));
+        const answer = await handler(toWebRequest(req, opts.hostname));
+        announceClose();
+        writeWebResponse(res, answer);
       } catch {
         // `handleRequest` catches its own errors and answers with a Response, so a
         // throw here is a last-resort failure building the Request or writing the
         // head — answer with the same generic 500 the buffered path uses.
         if (!res.headersSent) {
+          announceClose();
           res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
         }
         res.end(JSON.stringify({ error: "Internal server error." }));
