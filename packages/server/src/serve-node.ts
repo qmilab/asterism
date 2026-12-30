@@ -80,18 +80,22 @@ export function serveNode(
   opts: { port: number; hostname: string },
   handler: (req: Request) => Promise<Response>,
 ): Promise<RunningServer> {
-  // Every open connection, and how many requests on it are still being answered.
+  // Every open connection, how many requests on it are still being answered, and the
+  // reply to the newest of them.
   // Shutdown closes each one as its own count reaches zero, rather than asking the
   // server to close the idle ones: that misses a connection busy at that moment, and
   // node's idea of idle leaves out a connection that never sent a request (on Node 22
   // and 24) while including one whose reply is written but not yet delivered.
-  const connections = new Map<Socket, { unanswered: number }>();
+  const connections = new Map<Socket, { unanswered: number; newest?: ServerResponse }>();
   let stopping = false;
 
   const server = createServer((req, res) => {
     const socket = req.socket;
     const connection = connections.get(socket);
-    if (connection) connection.unanswered += 1;
+    if (connection) {
+      connection.unanswered += 1;
+      connection.newest = res;
+    }
     // "close" follows a delivered response and an abandoned one alike.
     res.on("close", () => {
       if (!connection) return;
@@ -102,14 +106,18 @@ export function serveNode(
     });
     // Tell the client when this answer is the connection's last. One that reused it
     // would have its request cut off, unable to tell whether the run it asked for had
-    // started; one that knows opens a new connection and is plainly refused.
+    // started; one that knows opens a new connection and is plainly refused. Replies
+    // go out in the order the requests came in, so the last is the newest request's,
+    // whichever is ready first.
     const announceClose = () => {
-      if (stopping && connection?.unanswered === 1) res.setHeader("connection", "close");
+      if (stopping && connection?.newest === res) res.setHeader("connection", "close");
     };
 
     // Nothing starts once shutdown has begun. New connections are already refused, and
     // a request arriving on an open one is refused too: its run could outlast the
     // connection, and a client that kept sending them could put off stopping for good.
+    // The client may see the connection close instead of this reply, if the one ahead
+    // of it had already been announced as the last.
     if (stopping) {
       res.writeHead(503, { "content-type": "application/json; charset=utf-8", connection: "close" });
       res.end(JSON.stringify({ error: "The server is shutting down." }));

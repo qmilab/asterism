@@ -293,6 +293,27 @@ test("stop() closes a connection whose reply was already streaming when shutdown
   expect(client.seen.tail).toEndWith("0\r\n\r\n");
 });
 
+test("the last reply on a connection says so even when it was ready first", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/first");
+  client.get("/second");
+  await reached("/first");
+  await reached("/second");
+
+  // Replies go out in the order the requests came in, whichever is ready first.
+  const stopped = running.stop();
+  reply("/second", "second answer");
+  await Bun.sleep(50);
+  reply("/first", "first answer");
+  await stopped;
+  await until(() => client.seen.closed);
+
+  const [first, second] = client.seen.tail.toLowerCase().split("second answer")[0]!.split("first answer");
+  expect(first).not.toContain("connection: close");
+  expect(second).toContain("connection: close");
+});
+
 /** A server whose one reply is streamed by the test, and which records what it started. */
 async function bindStreamed() {
   const started: string[] = [];

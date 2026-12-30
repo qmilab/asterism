@@ -8,7 +8,7 @@ Stopping `asterism serve` could take seconds, or not finish at all, with no run 
 
 ### Fixed
 
-- **`Ctrl+C` no longer waits on connections that have nothing left to do.** On an install running under Node, the server closed idle connections once, at the moment you pressed `Ctrl+C`. One that was still being answered then was left open afterwards, for the five seconds or so a client's connection is kept for reuse. One that had been opened and never used, as browsers do in advance, held the server open until the client went away. Each connection now closes as soon as its last answer has been delivered, and an unused one closes straight away. A run whose client is still waiting for it still finishes, and its answer still arrives, before the server stops. A request sent after that point, over a connection that is still open, is refused with a `503` instead of starting a run.
+- **`Ctrl+C` no longer waits on connections that have nothing left to do.** On an install running under Node, the server closed idle connections once, at the moment you pressed `Ctrl+C`. One that was still being answered then was left open afterwards, for the five seconds or so a client's connection is kept for reuse. One that had been opened and never used, as browsers do in advance, held the server open until the client went away. Each connection now closes as soon as its last answer has been delivered, and an unused one closes straight away. A run whose client is still waiting for it still finishes, and its answer still arrives, before the server stops. A request sent after that point, over a connection that is still open, no longer starts a run: it is refused with a `503`, or the connection closes without answering it.
 
 ## 0.9.3 — 2026-08-27
 
