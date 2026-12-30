@@ -4,6 +4,8 @@
 // serves Node installs is exercised here. The full path is additionally certified
 // on a real Node runtime by `scripts/node-acceptance.mjs`.
 
+import { once } from "node:events";
+import { connect } from "node:net";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { AsterismStore } from "@qmilab/asterism-core";
@@ -189,6 +191,244 @@ test("serveNode drains an in-flight SSE run on stop() instead of tearing it down
 
   // stop() resolves only after that in-flight SSE run drained.
   await stopped;
+});
+
+// The three below drive raw sockets, because what they pin is what shutdown does to a
+// connection the client keeps open — and whether `fetch` keeps one open is up to the
+// runtime. `serveNode` is given a handler directly, with each reply held back until the
+// test releases it by path.
+
+/** A server whose every reply waits until `reply(path, body)` is called for it. */
+async function bindHeld() {
+  const held = new Map<string, (body: string) => void>();
+  const running = await serveNode({ port: 0, hostname: "127.0.0.1" }, (req) => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    held.set(new URL(req.url).pathname, resolve);
+    return promise.then((body) => new Response(body));
+  });
+  return {
+    running,
+    reached: (path: string) => until(() => held.has(path)),
+    reply: (path: string, body: string) => held.get(path)!(body),
+  };
+}
+
+/** A client that never closes its own end, and counts what it is sent. */
+async function rawClient(port: number) {
+  const socket = connect(port, "127.0.0.1");
+  const seen = { bytes: 0, tail: "", closed: false };
+  socket.on("data", (chunk) => {
+    seen.bytes += chunk.length;
+    seen.tail = (seen.tail + chunk.toString("latin1")).slice(-2000);
+  });
+  socket.on("close", () => (seen.closed = true));
+  await once(socket, "connect"); // rejects if the connection is refused
+  socket.on("error", () => {});
+  return { socket, seen, get: (path: string) => socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`) };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached within 3s");
+    await Bun.sleep(5);
+  }
+}
+
+test("a connection is kept open for reuse until shutdown begins", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  try {
+    for (const path of ["/one", "/two"]) {
+      client.get(path);
+      await reached(path); // the second only arrives if the first answer left it open
+      reply(path, `answer to ${path}`);
+      await until(() => client.seen.tail.includes(`answer to ${path}`));
+    }
+    expect(client.seen.tail.toLowerCase()).not.toContain("connection: close");
+  } finally {
+    await running.stop();
+  }
+});
+
+test("stop() does not wait for a client that keeps its connection open after its answer", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/a");
+  await reached("/a"); // busy when shutdown begins, so closing idle connections then misses it
+
+  const began = performance.now();
+  const stopped = running.stop();
+  reply("/a", "the answer");
+  await stopped;
+
+  // Left to itself, node holds the connection for its keep-alive timeout: 5s and up.
+  expect(performance.now() - began).toBeLessThan(2000);
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("the answer");
+  // The client is told, so it does not send its next request into a closing connection.
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
+});
+
+test("stop() closes a connection whose reply was already streaming when shutdown began", async () => {
+  // Its headers have gone out, promising to keep the connection open, so the server has
+  // to close this one itself. A long run streamed over SSE is this case.
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (controller) => void (stream = controller) });
+  const running = await serveNode({ port: 0, hostname: "127.0.0.1" }, async () => new Response(body));
+  const client = await rawClient(running.port);
+  client.get("/stream");
+  stream.enqueue(new TextEncoder().encode("first part"));
+  await until(() => client.seen.tail.includes("first part"));
+
+  const began = performance.now();
+  const stopped = running.stop();
+  stream.enqueue(new TextEncoder().encode("last part"));
+  stream.close();
+  await stopped;
+
+  expect(performance.now() - began).toBeLessThan(2000);
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("last part");
+  expect(client.seen.tail).toEndWith("0\r\n\r\n");
+});
+
+test("the last reply on a connection says so even when it was ready first", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/first");
+  client.get("/second");
+  await reached("/first");
+  await reached("/second");
+
+  // Replies go out in the order the requests came in, whichever is ready first.
+  const stopped = running.stop();
+  reply("/second", "second answer");
+  await Bun.sleep(50);
+  reply("/first", "first answer");
+  await stopped;
+  await until(() => client.seen.closed);
+
+  const [first, second] = client.seen.tail.toLowerCase().split("second answer")[0]!.split("first answer");
+  expect(first).not.toContain("connection: close");
+  expect(second).toContain("connection: close");
+});
+
+/** A server whose one reply is streamed by the test, and which records what it started. */
+async function bindStreamed() {
+  const started: string[] = [];
+  const encode = (text: string) => new TextEncoder().encode(text);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (controller) => void (stream = controller) });
+  const { promise: headersMayGo, resolve: sendHeaders } = Promise.withResolvers<void>();
+  const running = await serveNode({ port: 0, hostname: "127.0.0.1" }, async (req) => {
+    started.push(new URL(req.url).pathname);
+    if (started.length > 1) return new Response("should not have been started");
+    await headersMayGo;
+    return new Response(body);
+  });
+  return {
+    running,
+    started,
+    sendHeaders,
+    send: (text: string) => stream.enqueue(encode(text)),
+    finish: () => stream.close(),
+  };
+}
+
+test("a request arriving after stop() starts nothing, and is told why", async () => {
+  const { running, started, sendHeaders, send, finish } = await bindStreamed();
+  const client = await rawClient(running.port);
+  client.get("/stream");
+  sendHeaders();
+  send("first part");
+  await until(() => client.seen.tail.includes("first part"));
+
+  const stopped = running.stop();
+  client.get("/late"); // over the connection that is still being answered
+  await Bun.sleep(100);
+  expect(started).toEqual(["/stream"]);
+
+  send("last part");
+  finish();
+  await stopped;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("last part"); // the answer under way is unharmed
+  expect(client.seen.tail).toContain("503");
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
+});
+
+test("a request arriving after the connection's last reply was announced starts nothing", async () => {
+  const { running, started, sendHeaders, send, finish } = await bindStreamed();
+  const client = await rawClient(running.port);
+  client.get("/stream");
+  await until(() => started.length === 1);
+
+  // The headers go out after shutdown begins, so they say this reply is the last. The
+  // connection closes behind it, and a run started now would be cut off part-way.
+  const stopped = running.stop();
+  sendHeaders();
+  send("first part");
+  await until(() => client.seen.tail.includes("first part"));
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
+  client.get("/late");
+  await Bun.sleep(100);
+  expect(started).toEqual(["/stream"]);
+
+  send("last part");
+  finish();
+  await stopped;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("last part");
+});
+
+test("stop() lets a slow client finish a large reply while others are closed", async () => {
+  const size = 24 * 1024 * 1024; // far more than the socket buffers hold
+  const { running, reached, reply } = await bindHeld();
+  const quick = await rawClient(running.port);
+  const slow = await rawClient(running.port);
+  quick.get("/quick");
+  slow.get("/slow");
+  await reached("/quick");
+  await reached("/slow");
+  slow.socket.pause();
+
+  const stopped = running.stop();
+  reply("/slow", "x".repeat(size));
+  await Bun.sleep(100); // the large reply is written, and stuck behind a client not reading it
+  reply("/quick", "done");
+  await until(() => quick.seen.closed);
+  slow.socket.resume();
+
+  await stopped;
+  await until(() => slow.seen.closed);
+  expect(slow.seen.bytes).toBeGreaterThan(size);
+  // The byte count alone would let headers and framing stand in for a lost ending.
+  expect(slow.seen.tail).toEndWith("x\r\n0\r\n\r\n");
+});
+
+test("stop() waits for a second request sent on a connection before the first was answered", async () => {
+  const { running, reached, reply } = await bindHeld();
+  const client = await rawClient(running.port);
+  client.get("/first");
+  client.get("/second");
+  await reached("/first");
+  await reached("/second"); // both are being worked on, over one connection
+
+  let stopped = false;
+  const stopping = running.stop().then(() => (stopped = true));
+  reply("/first", "first answer");
+  await until(() => client.seen.tail.includes("first answer"));
+  await Bun.sleep(50);
+  expect(stopped).toBe(false);
+  // Not the connection's last answer, so it must not be announced as one.
+  expect(client.seen.tail.toLowerCase()).not.toContain("connection: close");
+
+  reply("/second", "second answer");
+  await stopping;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("second answer");
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
 });
 
 test("serveNode answers a malformed body with a clean 400, not a crash", async () => {

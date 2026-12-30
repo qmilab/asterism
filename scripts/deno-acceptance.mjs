@@ -21,6 +21,8 @@
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -352,6 +354,13 @@ async function part3DrainUnderDeno() {
 
   const running = await serve({ store, agent, adapter, authToken: HTTP_TOKEN, port: 0 });
   try {
+    // A connection that is opened and never used, as a browser opens spares. Opened
+    // before the run's own, so that by the time the run is reached the server is certain
+    // to have accepted this one; one still waiting to be accepted would prove nothing.
+    const silent = connect(running.port, "127.0.0.1");
+    await once(silent, "connect"); // rejects if the connection is refused
+    silent.on("error", () => {});
+
     const inflight = fetch(`${running.url}/agents/personal/runs`, {
       method: "POST",
       headers: authed({ "content-type": "application/json", accept: "text/event-stream" }),
@@ -365,7 +374,11 @@ async function part3DrainUnderDeno() {
 
     const body = await (await inflight).text();
     check("SSE run drained to its result frame on shutdown", body.includes("event: result") && body.includes("drained on deno"));
-    await stopped; // resolves only after the in-flight run drained
+    // Resolves once the in-flight run drained, and then promptly: neither the client's
+    // kept-open connection nor the silent one has anything left to wait for. The silent
+    // one used to hold shutdown for as long as it stayed open.
+    const late = new Promise((r) => setTimeout(r, 2000, "late").unref?.());
+    check("shutdown does not wait on connections with nothing left to answer", (await Promise.race([stopped, late])) !== "late");
 
     // The run reached the store before it was torn down (no write-after-close).
     const events = store.events.tail(agent.id, {});
