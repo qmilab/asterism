@@ -12,21 +12,27 @@ name: release
 # the merge commit. This workflow refuses to publish if the tag and the committed
 # versions disagree, so a forgotten bump fails fast instead of mis-publishing.
 #
-# One-time prerequisites:
-#   - NPM_TOKEN repo secret = an npm **Automation** access token. The account's 2FA is
-#     auth-and-writes, and an Automation token is the supported way to publish from CI
-#     without an interactive OTP. (OIDC trusted publishing is a future hardening.)
-#   - First GHCR image publish lands the package private — flip it public once in the
-#     org Packages settings (that is the container workflow's concern, noted here for
-#     the whole release picture).
+# There is no npm token. Each package's settings on npmjs.com name this workflow as its
+# trusted publisher, and npm lets it publish on GitHub's word that this is the workflow
+# running. RENAMING THIS FILE BREAKS THAT, for every package. To set a package up:
+#
+#   npm trust github <package> --file release.yml --repo qmilab/asterism --allow-publish
+#
+# A new setting expires unless a publish succeeds within two days, so make it on the day of a
+# release, not before. To rehearse, run this workflow by hand from the Actions tab: it does
+# everything up to publishing, and says whether npm would accept each package.
+#
+# The container image is published to GHCR by its own workflow. The first publish of a new
+# image name lands private; flip it public once in the org Packages settings.
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch: # a rehearsal: every step that publishes is limited to a pushed tag
 
 permissions:
   contents: write   # create the GitHub Release
-  id-token: write   # npm provenance via GitHub OIDC
+  id-token: write   # prove to npm which workflow this is, and sign provenance
 
 jobs:
   npm:
@@ -38,16 +44,22 @@ jobs:
         with:
           bun-version: latest
 
-      # npm is what actually publishes (provenance + the registry auth); Bun only
-      # packs. Point npm at the public registry so NODE_AUTH_TOKEN is used for auth.
+      # npm is what actually publishes; Bun only packs. Publishing without a token needs npm
+      # 11.5.1, and Node 22 comes with npm 10. `registry-url` is left out on purpose: it
+      # writes a placeholder token into npm's config, which turns "not logged in" into a
+      # confusing refusal.
       - uses: actions/setup-node@v5
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '26'
+
+      # First, because it takes seconds and a release that cannot finish should not start.
+      - name: npm will accept every package
+        run: node scripts/npm-trust-check.mjs
 
       - run: bun install --frozen-lockfile
 
       - name: Verify the tag matches the committed package versions
+        if: github.event_name == 'push'
         run: |
           tag="${GITHUB_REF_NAME#v}"
           for pkg in core adapter-pi adapter-lodestar reflect recall-local server channels cli; do
@@ -69,8 +81,7 @@ jobs:
       - run: bun test
 
       - name: Publish packages to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        if: github.event_name == 'push'
         run: |
           set -euo pipefail
           # Dependency order: core first, the CLI (which depends on the rest) last.
@@ -96,6 +107,7 @@ jobs:
           done
 
       - name: Create the GitHub Release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
