@@ -10,6 +10,10 @@ Stopping `asterism serve` could take seconds, or not finish at all, with no run 
 
 - **`Ctrl+C` no longer waits on connections that have nothing left to do.** On an install running under Node, the server closed idle connections once, at the moment you pressed `Ctrl+C`. One that was still being answered then was left open afterwards, for the five seconds or so a client's connection is kept for reuse. One that had been opened and never used, as browsers do in advance, held the server open until the client went away. Each connection now closes as soon as its last answer has been delivered, and an unused one closes straight away. A run whose client is still waiting for it still finishes, and its answer still arrives, before the server stops. A request sent after that point, over a connection that is still open, no longer starts a run: it is refused with a `503`, or the connection closes without answering it.
 
+### Security
+
+- **The container image no longer ships five packages with published advisories.** `ws`, `semver`, `protobufjs` and one of its two copies of `zod` are now fixed versions, and `fast-xml-parser` is gone. None of them is used at runtime with the built-in model providers, and a fresh npm install already avoided them. The other copy of `zod` remains, waiting on a release of Lodestar: only the opt-in trace loads it, and nothing an agent or a caller sends reaches the affected code.
+
 ## 0.9.3 — 2026-08-27
 
 Asterism's own documentation kept calling part of Asterism "the kernel". It is the name the code uses for the component that holds identity, trust and the destructive-action gate, and it means nothing to someone deciding whether to run an agent on their laptop — the point of that component is that *Asterism* decides what an agent may do, not the operating system and not the model. Eight passages said the word out loud, including the first paragraph a reader meets on the project's own site.
