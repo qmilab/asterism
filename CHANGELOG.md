@@ -2,7 +2,7 @@
 
 All notable changes to Asterism are documented here. Versions follow [SemVer](https://semver.org); all `@qmilab/asterism*` packages are versioned and released together.
 
-## 0.9.4
+## 0.9.4 — 2026-12-30
 
 Stopping `asterism serve` could take seconds, or not finish at all, with no run in progress and nothing on screen to say why.
 
