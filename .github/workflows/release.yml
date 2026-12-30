@@ -12,15 +12,24 @@ name: release
 # the merge commit. This workflow refuses to publish if the tag and the committed
 # versions disagree, so a forgotten bump fails fast instead of mis-publishing.
 #
-# There is no npm token. Each package's settings on npmjs.com name this workflow as its
-# trusted publisher, and npm lets it publish on GitHub's word that this is the workflow
-# running. RENAMING THIS FILE BREAKS THAT, for every package. To set a package up:
+# There is no npm token. Each package's settings on npmjs.com name this workflow and the
+# `npm` environment as its trusted publisher, and npm lets it publish on GitHub's word that
+# this is what is running. RENAMING THIS FILE, OR THAT ENVIRONMENT, BREAKS IT for every package.
 #
-#   npm trust github <package> --file release.yml --repo qmilab/asterism --allow-publish
+# So whatever runs in the `npm` job can publish as us. That job installs no dependencies and
+# runs nothing but this repo's own check and npm itself; everything that runs other people's
+# code is in `build`, which has no such authority. The environment admits only `main` and
+# `v*` tags, so a workflow edited on some other branch cannot reach npm either.
 #
-# A new setting expires unless a publish succeeds within two days, so make it on the day of a
-# release, not before. To rehearse, run this workflow by hand from the Actions tab: it does
-# everything up to publishing, and says whether npm would accept each package.
+# To set a package up, on the day of a release: a new setting expires unless a publish
+# succeeds within two days.
+#
+#   npm trust github <package> --file release.yml --repo qmilab/asterism --env npm --allow-publish
+#
+# The package has to exist on npm already, so a brand-new one needs its first version
+# published by hand, by a maintainer, before a release that includes it can go out.
+#
+# To rehearse, run this workflow by hand on `main`: it does everything up to publishing.
 #
 # The container image is published to GHCR by its own workflow. The first publish of a new
 # image name lands private; flip it public once in the org Packages settings.
@@ -28,14 +37,14 @@ name: release
 on:
   push:
     tags: ['v*']
-  workflow_dispatch: # a rehearsal: every step that publishes is limited to a pushed tag
+  workflow_dispatch: # a rehearsal: what publishes is limited to a pushed tag
 
 permissions:
-  contents: write   # create the GitHub Release
-  id-token: write   # prove to npm which workflow this is, and sign provenance
+  contents: read
 
 jobs:
-  npm:
+  # Compilation and the full suite gate the publish — a release never ships red.
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -44,17 +53,9 @@ jobs:
         with:
           bun-version: latest
 
-      # npm is what actually publishes; Bun only packs. Publishing without a token needs npm
-      # 11.5.1, and Node 22 comes with npm 10. `registry-url` is left out on purpose: it
-      # writes a placeholder token into npm's config, which turns "not logged in" into a
-      # confusing refusal.
       - uses: actions/setup-node@v5
         with:
           node-version: '26'
-
-      # First, because it takes seconds and a release that cannot finish should not start.
-      - name: npm will accept every package
-        run: node scripts/npm-trust-check.mjs
 
       - run: bun install --frozen-lockfile
 
@@ -76,40 +77,79 @@ jobs:
           fi
           echo "All package versions match $tag."
 
-      # Compilation and the full suite gate the publish — a release never ships red.
       - run: bun run build
       - run: bun test
+
+      # Bun packs, because it rewrites `workspace:*` to the real version from the lockfile.
+      - name: Pack every package
+        run: |
+          set -euo pipefail
+          for pkg in core adapter-pi adapter-lodestar reflect recall-local server channels cli; do
+            ( cd "packages/$pkg" && bun pm pack --destination "$RUNNER_TEMP/packed" )
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packed
+          path: ${{ runner.temp }}/packed/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write   # prove to npm which workflow this is, and sign provenance
+    steps:
+      - uses: actions/checkout@v5
+
+      # Publishing without a token needs npm 11.5.1, and Node 22 comes with npm 10.
+      # `registry-url` is left out on purpose: it writes a placeholder token into npm's
+      # config, which turns "not logged in" into a confusing refusal.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: packed
+          path: packed
+
+      - name: npm accepts this workflow for every package
+        run: node scripts/npm-trust-check.mjs
 
       - name: Publish packages to npm
         if: github.event_name == 'push'
         run: |
           set -euo pipefail
           # Dependency order: core first, the CLI (which depends on the rest) last.
-          # Each package is packed with Bun — which rewrites workspace:* to the real
-          # version from the lockfile — then published from that tarball with npm.
           # Idempotent: a version already on the registry is skipped, so a re-run
           # completes a partial publish rather than failing on the first conflict.
           for pkg in core adapter-pi adapter-lodestar reflect recall-local server channels cli; do
-            dir="packages/$pkg"
-            name="$(node -p "require('./$dir/package.json').name")"
-            version="$(node -p "require('./$dir/package.json').version")"
+            name="$(node -p "require('./packages/$pkg/package.json').name")"
+            version="$(node -p "require('./packages/$pkg/package.json').version")"
             if npm view "$name@$version" version >/dev/null 2>&1; then
               echo "$name@$version already on npm — skipping."
               continue
             fi
-            echo "Packing $name@$version"
-            out="$(mktemp -d)"
-            ( cd "$dir" && bun pm pack --destination "$out" )
-            tgz="$(ls "$out"/*.tgz | head -1)"
+            tgz="$(node -p "'./packed/' + '$name'.slice(1).replace('/', '-') + '-$version.tgz'")"
             echo "Publishing $tgz"
-            # If provenance ever fails on a prepacked tarball, drop --provenance here.
             npm publish "$tgz" --access public --provenance
           done
 
+  github-release:
+    needs: npm
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Create the GitHub Release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           tag="$GITHUB_REF_NAME"
           if gh release view "$tag" >/dev/null 2>&1; then

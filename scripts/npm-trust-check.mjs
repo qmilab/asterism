@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Ask npm whether it will let this workflow publish every package, before publishing any.
+// Ask npm whether it accepts this workflow for every package, before publishing any.
 //
 // A release publishes with no stored token. GitHub signs a statement of which workflow is
 // running, npm exchanges it for a short-lived token, and it does so only for a package whose
@@ -10,11 +10,13 @@
 //   - The packages go out one at a time, and a published version cannot be taken back. One
 //     wrong setting would leave a release half on npm.
 //
-// So this performs the same exchange `npm publish` does, for every package, and refuses unless
-// all of them succeed. It publishes nothing and prints no token.
+// So this performs the same exchange `npm publish` does, for every package, and refuses if any
+// version still to be published would be turned away. A refusal for a version already on npm
+// is only a warning: the release skips those, and re-running one that stopped part-way must
+// not be blocked by a package it has finished with. It publishes nothing and prints no token.
 //
 // What it cannot see: whether a package's settings allow `npm publish` or only staging. npm
-// says no more than that the exchange succeeded.
+// says no more than that the exchange succeeded. `npm trust list <package>` shows which.
 //
 // `--self-test` runs it against a stand-in for GitHub and npm, and checks that it still refuses.
 
@@ -36,8 +38,8 @@ function publishedPackages() {
     .filter((path) => existsSync(path))
     .map((path) => JSON.parse(readFileSync(path, "utf8")))
     .filter((manifest) => manifest.private !== true)
-    .map((manifest) => manifest.name)
-    .sort();
+    .map(({ name, version }) => ({ name, version }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
 }
 
 function npmIsTooOld(version) {
@@ -48,42 +50,51 @@ function npmIsTooOld(version) {
   return false;
 }
 
-/** The reasons a publish would fail, empty when there are none. */
-async function problems({ names, npmVersion, env, registry }) {
-  if (names.length === 0) return ["Found no packages to publish."];
+/** Why a publish would fail (`errors`), and refusals this release does not depend on. */
+async function check({ packages, npmVersion, env, registry }) {
+  const stop = (reason) => ({ errors: [reason], warnings: [] });
+  if (packages.length === 0) return stop("Found no packages to publish.");
   if (npmIsTooOld(npmVersion)) {
-    return [`npm ${npmVersion.trim()} is too old; this needs ${MIN_NPM.join(".")} or newer.`];
+    return stop(`npm ${npmVersion.trim()} is too old; this needs ${MIN_NPM.join(".")} or newer.`);
   }
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!requestUrl || !requestToken) {
-    return ["GitHub offered no identity. This runs in a workflow with `id-token: write`."];
+    return stop("GitHub offered no identity. This runs in a job with `id-token: write`.");
   }
 
   const url = new URL(requestUrl);
   url.searchParams.append("audience", `npm:${new URL(registry).hostname}`);
   const signed = await fetch(url, { headers: { authorization: `Bearer ${requestToken}` } });
   const identity = signed.ok ? (await signed.json()).value : undefined;
-  if (!identity) return [`GitHub would not sign an identity for this run (${signed.status}).`];
+  if (!identity) return stop(`GitHub would not sign an identity for this run (${signed.status}).`);
 
-  const refused = await Promise.all(
-    names.map(async (name) => {
-      const path = `/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`;
+  const errors = [];
+  const warnings = [];
+  await Promise.all(
+    packages.map(async ({ name, version }) => {
+      const escaped = name.replace("/", "%2f");
+      const path = `/-/npm/v1/oidc/token/exchange/package/${escaped}`;
       const response = await fetch(new URL(path, registry), {
         method: "POST",
         headers: { authorization: `Bearer ${identity}` },
       });
       const body = await response.json().catch(() => ({}));
-      if (response.ok && body.token) return undefined;
-      return `${name}: npm refused (${response.status}${body.message ? `, ${body.message}` : ""}).`;
+      if (response.ok && body.token) return;
+      const why = `${name}: npm refused (${response.status}${body.message ? `, ${body.message}` : ""}).`;
+      // Anything but a plain yes means it may still need publishing.
+      const live = (await fetch(new URL(`/${escaped}/${version}`, registry))).status === 200;
+      if (live) warnings.push(`${why} ${version} is already on npm, so this release does not need it.`);
+      else errors.push(why);
     }),
   );
-  return refused.filter((reason) => reason !== undefined);
+  return { errors: errors.sort(), warnings: warnings.sort() };
 }
 
 async function selfTest() {
   let refuse = new Set();
   let tokenless = new Set();
+  let live = new Set();
   let signs = true;
   const seen = [];
   const server = createServer((req, res) => {
@@ -94,36 +105,46 @@ async function selfTest() {
     };
     seen.push(`${req.method} ${url.pathname}${url.search} ${req.headers.authorization}`);
     if (url.pathname === "/identity") return signs ? reply(200, { value: "signed" }) : reply(403, {});
+    if (!url.pathname.includes("/oidc/")) return reply(live.has(url.pathname) ? 200 : 404, {});
     const name = decodeURIComponent(url.pathname.split("/package/")[1] ?? "");
     if (refuse.has(name)) return reply(404, { message: "no trusted publisher" });
     return reply(200, tokenless.has(name) ? {} : { token: "secret-token" });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const registry = `http://127.0.0.1:${server.address().port}/`;
-  const names = publishedPackages();
+  const packages = publishedPackages();
   const good = {
-    names,
+    packages,
     npmVersion: "11.5.1",
     registry,
     env: { ACTIONS_ID_TOKEN_REQUEST_URL: `${registry}identity?v=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "ask" },
   };
-  const last = names.at(-1);
+  const last = packages.at(-1).name;
+  const lastPath = `/${last.replace("/", "%2f")}/${packages.at(-1).version}`;
 
   const failures = [];
   const expect = async (label, input, matches) => {
-    const found = await problems(input);
+    const found = await check(input);
     if (!matches(found)) failures.push(`${label}: got ${JSON.stringify(found)}`);
-    if (found.some((reason) => reason.includes("secret-token"))) failures.push(`${label}: printed a token`);
+    if (JSON.stringify(found).includes("secret-token")) failures.push(`${label}: printed a token`);
   };
-  const one = (pattern) => (found) => found.length === 1 && pattern.test(found[0]);
+  const clean = ({ errors, warnings }) => errors.length === 0 && warnings.length === 0;
+  const one = (pattern) => ({ errors, warnings }) =>
+    errors.length === 1 && pattern.test(errors[0]) && warnings.length === 0;
 
-  await expect("every package trusted", good, (found) => found.length === 0);
-  const asked = names.map((n) => `POST /-/npm/v1/oidc/token/exchange/package/${n.replace("/", "%2f")} Bearer signed`);
+  await expect("every package trusted", good, clean);
+  const asked = packages.map(({ name: n }) => `POST /-/npm/v1/oidc/token/exchange/package/${n.replace("/", "%2f")} Bearer signed`);
   if (!seen.includes("GET /identity?v=1&audience=npm%3A127.0.0.1 Bearer ask")) failures.push("asked GitHub wrongly");
   if (!asked.every((request) => seen.includes(request))) failures.push("did not ask npm about every package");
 
   refuse = new Set([last]);
   await expect("one package not trusted", good, one(new RegExp(`^${last}: npm refused \\(404, no trusted`)));
+  live = new Set([lastPath]);
+  await expect("not trusted, but already published", good, ({ errors, warnings }) =>
+    errors.length === 0 && warnings.length === 1 && /refused.*already on npm/.test(warnings[0]));
+  live = new Set([lastPath.replace(/[^/]+$/, "0.0.1")]);
+  await expect("not trusted, another version published", good, one(/npm refused/));
+  live = new Set();
   refuse = new Set();
   tokenless = new Set([last]);
   await expect("accepted, but no token", good, one(/npm refused \(200\)/));
@@ -132,12 +153,12 @@ async function selfTest() {
   await expect("GitHub will not sign", good, one(/would not sign.*403/));
   signs = true;
   await expect("no id-token permission", { ...good, env: {} }, one(/offered no identity/));
-  await expect("no packages", { ...good, names: [] }, one(/no packages/));
+  await expect("no packages", { ...good, packages: [] }, one(/no packages/));
   for (const old of ["10.9.9", "11.4.9", "11.5.0"]) {
     await expect(`npm ${old}`, { ...good, npmVersion: old }, one(/too old/));
   }
   for (const recent of ["11.5.1", "11.21.3", "12.0.0"]) {
-    await expect(`npm ${recent}`, { ...good, npmVersion: recent }, (found) => found.length === 0);
+    await expect(`npm ${recent}`, { ...good, npmVersion: recent }, clean);
   }
   server.close();
   return failures;
@@ -149,10 +170,14 @@ if (process.argv.includes("--self-test")) {
   console.log(failures.length === 0 ? "Self-test passed: it refuses what npm would." : "SELF-TEST FAILED");
   process.exitCode = failures.length === 0 ? 0 : 1;
 } else {
-  const names = publishedPackages();
+  const packages = publishedPackages();
   const npmVersion = execFileSync("npm", ["--version"], { encoding: "utf8" });
-  const found = await problems({ names, npmVersion, env: process.env, registry: REGISTRY });
-  for (const reason of found) console.error(`::error::${reason}`);
-  if (found.length === 0) console.log(`npm will let this workflow publish all ${names.length} packages.`);
-  process.exitCode = found.length === 0 ? 0 : 1;
+  const { errors, warnings } = await check({ packages, npmVersion, env: process.env, registry: REGISTRY });
+  for (const reason of warnings) console.log(`::warning::${reason}`);
+  for (const reason of errors) console.error(`::error::${reason}`);
+  if (errors.length === 0) {
+    console.log(`npm accepts this workflow for ${packages.length - warnings.length} of ${packages.length} packages.`);
+    console.log("It does not say whether they allow direct publishing: `npm trust list <package>` does.");
+  }
+  process.exitCode = errors.length === 0 ? 0 : 1;
 }
