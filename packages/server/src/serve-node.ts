@@ -97,7 +97,7 @@ export function serveNode(
       if (!connection) return;
       connection.unanswered -= 1;
       // The count, not the event, decides: a client may have sent its next request
-      // without waiting for this answer, and that run is still in flight.
+      // without waiting for this answer, and that one is still to be answered.
       if (stopping && connection.unanswered === 0) socket.destroySoon();
     });
     // Tell the client when this answer is the connection's last. One that reused it
@@ -106,6 +106,15 @@ export function serveNode(
     const announceClose = () => {
       if (stopping && connection?.unanswered === 1) res.setHeader("connection", "close");
     };
+
+    // Nothing starts once shutdown has begun. New connections are already refused, and
+    // a request arriving on an open one is refused too: its run could outlast the
+    // connection, and a client that kept sending them could put off stopping for good.
+    if (stopping) {
+      res.writeHead(503, { "content-type": "application/json; charset=utf-8", connection: "close" });
+      res.end(JSON.stringify({ error: "The server is shutting down." }));
+      return;
+    }
 
     void (async () => {
       try {

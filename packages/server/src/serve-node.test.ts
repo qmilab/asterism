@@ -293,6 +293,74 @@ test("stop() closes a connection whose reply was already streaming when shutdown
   expect(client.seen.tail).toEndWith("0\r\n\r\n");
 });
 
+/** A server whose one reply is streamed by the test, and which records what it started. */
+async function bindStreamed() {
+  const started: string[] = [];
+  const encode = (text: string) => new TextEncoder().encode(text);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (controller) => void (stream = controller) });
+  const { promise: headersMayGo, resolve: sendHeaders } = Promise.withResolvers<void>();
+  const running = await serveNode({ port: 0, hostname: "127.0.0.1" }, async (req) => {
+    started.push(new URL(req.url).pathname);
+    if (started.length > 1) return new Response("should not have been started");
+    await headersMayGo;
+    return new Response(body);
+  });
+  return {
+    running,
+    started,
+    sendHeaders,
+    send: (text: string) => stream.enqueue(encode(text)),
+    finish: () => stream.close(),
+  };
+}
+
+test("a request arriving after stop() starts nothing, and is told why", async () => {
+  const { running, started, sendHeaders, send, finish } = await bindStreamed();
+  const client = await rawClient(running.port);
+  client.get("/stream");
+  sendHeaders();
+  send("first part");
+  await until(() => client.seen.tail.includes("first part"));
+
+  const stopped = running.stop();
+  client.get("/late"); // over the connection that is still being answered
+  await Bun.sleep(100);
+  expect(started).toEqual(["/stream"]);
+
+  send("last part");
+  finish();
+  await stopped;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("last part"); // the answer under way is unharmed
+  expect(client.seen.tail).toContain("503");
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
+});
+
+test("a request arriving after the connection's last reply was announced starts nothing", async () => {
+  const { running, started, sendHeaders, send, finish } = await bindStreamed();
+  const client = await rawClient(running.port);
+  client.get("/stream");
+  await until(() => started.length === 1);
+
+  // The headers go out after shutdown begins, so they say this reply is the last. The
+  // connection closes behind it, and a run started now would be cut off part-way.
+  const stopped = running.stop();
+  sendHeaders();
+  send("first part");
+  await until(() => client.seen.tail.includes("first part"));
+  expect(client.seen.tail.toLowerCase()).toContain("connection: close");
+  client.get("/late");
+  await Bun.sleep(100);
+  expect(started).toEqual(["/stream"]);
+
+  send("last part");
+  finish();
+  await stopped;
+  await until(() => client.seen.closed);
+  expect(client.seen.tail).toContain("last part");
+});
+
 test("stop() lets a slow client finish a large reply while others are closed", async () => {
   const size = 24 * 1024 * 1024; // far more than the socket buffers hold
   const { running, reached, reply } = await bindHeld();
