@@ -11,9 +11,10 @@
 //     wrong setting would leave a release half on npm.
 //
 // So this performs the same exchange `npm publish` does, for every package, and refuses if any
-// version still to be published would be turned away. A refusal for a version already on npm
-// is only a warning: the release skips those, and re-running one that stopped part-way must
-// not be blocked by a package it has finished with. It publishes nothing and prints no token.
+// version still to be published would be turned away. In a release, a refusal for a version
+// already on npm is only a warning: those are skipped, and re-running one that stopped part-way
+// must not be blocked by a package it has finished with. In a rehearsal every refusal counts,
+// because finding them is what it is for. It publishes nothing and prints no token.
 //
 // What it cannot see: whether a package's settings allow `npm publish` or only staging. npm
 // says no more than that the exchange succeeded. `npm trust list <package>` shows which.
@@ -69,6 +70,7 @@ async function check({ packages, npmVersion, env, registry }) {
   const identity = signed.ok ? (await signed.json()).value : undefined;
   if (!identity) return stop(`GitHub would not sign an identity for this run (${signed.status}).`);
 
+  const releasing = env.GITHUB_EVENT_NAME === "push";
   const errors = [];
   const warnings = [];
   await Promise.all(
@@ -83,7 +85,7 @@ async function check({ packages, npmVersion, env, registry }) {
       if (response.ok && body.token) return;
       const why = `${name}: npm refused (${response.status}${body.message ? `, ${body.message}` : ""}).`;
       // Anything but a plain yes means it may still need publishing.
-      const live = (await fetch(new URL(`/${escaped}/${version}`, registry))).status === 200;
+      const live = releasing && (await fetch(new URL(`/${escaped}/${version}`, registry))).status === 200;
       if (live) warnings.push(`${why} ${version} is already on npm, so this release does not need it.`);
       else errors.push(why);
     }),
@@ -117,8 +119,9 @@ async function selfTest() {
     packages,
     npmVersion: "11.5.1",
     registry,
-    env: { ACTIONS_ID_TOKEN_REQUEST_URL: `${registry}identity?v=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "ask" },
+    env: { ACTIONS_ID_TOKEN_REQUEST_URL: `${registry}identity?v=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "ask", GITHUB_EVENT_NAME: "push" },
   };
+  const rehearsal = { ...good, env: { ...good.env, GITHUB_EVENT_NAME: "workflow_dispatch" } };
   const last = packages.at(-1).name;
   const lastPath = `/${last.replace("/", "%2f")}/${packages.at(-1).version}`;
 
@@ -142,6 +145,7 @@ async function selfTest() {
   live = new Set([lastPath]);
   await expect("not trusted, but already published", good, ({ errors, warnings }) =>
     errors.length === 0 && warnings.length === 1 && /refused.*already on npm/.test(warnings[0]));
+  await expect("the same, in a rehearsal", rehearsal, one(/npm refused/));
   live = new Set([lastPath.replace(/[^/]+$/, "0.0.1")]);
   await expect("not trusted, another version published", good, one(/npm refused/));
   live = new Set();
