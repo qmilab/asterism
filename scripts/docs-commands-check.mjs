@@ -1990,8 +1990,8 @@ function report(total, tally, groups, coverageWork) {
 
     // Which packages npm publishes is derived here from each manifest's `private` flag, and
     // it decides which READMEs the command pass reads. The only other enumeration of that
-    // same set in this repo is `release.yml`, which spells it out by hand in two `for pkg
-    // in …` loops — so comparing the two is both how this derivation is proved right and
+    // same set in this repo is `release.yml`, which spells it out by hand in its `for
+    // pkg in …` loops — so comparing the two is both how this derivation is proved right and
     // how a package missing from the release loops (added to the workspace, never
     // published) would be noticed. Neither list is trusted; they are made to agree.
     const releaseYml = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");

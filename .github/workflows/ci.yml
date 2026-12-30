@@ -54,6 +54,10 @@ jobs:
       - name: No committed build or database artifacts
         run: node scripts/no-tracked-artifacts.mjs
 
+      # The check itself needs a release workflow's identity, so only its self-test runs here.
+      - name: npm publishing check can still refuse (self-test)
+        run: node scripts/npm-trust-check.mjs --self-test
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
